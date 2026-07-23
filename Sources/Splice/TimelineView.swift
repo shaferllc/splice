@@ -2,47 +2,64 @@ import SwiftUI
 
 // MARK: - Layout math
 
-/// Maps the contiguous edit timeline onto pixels, segment by segment.
+/// Maps the visible slice of the edit timeline onto pixels, segment by segment.
+/// `viewStart` / `visibleDuration` are the zoom window; at zoom 1 they cover the whole edit.
 struct StripLayout {
     struct Entry {
+        /// Index into the original segment array — entries are filtered to the viewport,
+        /// so positions in `entries` are not segment indices.
+        let index: Int
         let segment: Segment
         let x0: CGFloat
         let x1: CGFloat
     }
 
+    /// Only the entries that intersect the viewport — off-screen segments are dropped
+    /// so drawing and hit-testing stay cheap however far you zoom in.
     let entries: [Entry]
     let width: CGFloat
     let editDuration: Double
+    let viewStart: Double
+    let visibleDuration: Double
 
-    init(segments: [Segment], width: CGFloat) {
+    init(segments: [Segment], width: CGFloat, viewStart: Double = 0, visibleDuration: Double? = nil) {
         self.width = max(1, width)
         let total = segments.reduce(0) { $0 + $1.duration }
         self.editDuration = total
+        let visible = max(0.0001, visibleDuration ?? (total > 0 ? total : 1))
+        self.visibleDuration = visible
+        self.viewStart = viewStart
         var built: [Entry] = []
         if total > 0 {
-            let scale = self.width / CGFloat(total)
-            var x: CGFloat = 0
-            for seg in segments {
+            let scale = self.width / CGFloat(visible)
+            var x = CGFloat(-viewStart) * scale
+            for (i, seg) in segments.enumerated() {
                 let w = CGFloat(seg.duration) * scale
-                built.append(Entry(segment: seg, x0: x, x1: x + w))
+                if x + w >= -2, x <= self.width + 2 {
+                    built.append(Entry(index: i, segment: seg, x0: x, x1: x + w))
+                }
                 x += w
             }
         }
         self.entries = built
     }
 
-    var pxPerSec: CGFloat {
-        editDuration > 0 ? width / CGFloat(editDuration) : 1
-    }
+    var pxPerSec: CGFloat { width / CGFloat(visibleDuration) }
+
+    var viewEnd: Double { viewStart + visibleDuration }
 
     func x(forEdit t: Double) -> CGFloat {
         guard editDuration > 0 else { return 0 }
-        return CGFloat(min(max(0, t), editDuration)) * pxPerSec
+        return CGFloat(min(max(0, t), editDuration) - viewStart) * pxPerSec
+    }
+
+    func isVisible(edit t: Double) -> Bool {
+        t >= viewStart - 0.001 && t <= viewEnd + 0.001
     }
 
     func editTime(atX x: CGFloat) -> Double {
         guard editDuration > 0 else { return 0 }
-        return Double(min(max(0, x), width) / pxPerSec)
+        return min(max(0, viewStart + Double(x / pxPerSec)), editDuration)
     }
 
     func segment(atX x: CGFloat) -> Segment? {
@@ -51,7 +68,8 @@ struct StripLayout {
 
     func edgeHit(atX x: CGFloat, tolerance: CGFloat) -> (index: Int, leading: Bool)? {
         var best: (score: CGFloat, index: Int, leading: Bool)?
-        for (i, e) in entries.enumerated() {
+        for e in entries {
+            let i = e.index
             for (ex, leading) in [(e.x0, true), (e.x1, false)] {
                 let d = abs(ex - x)
                 guard d <= tolerance else { continue }
@@ -78,6 +96,7 @@ enum StripStyle {
     static let waveDim = Color(red: 0.35, green: 0.82, blue: 0.75).opacity(0.55)
     static let selection = Color.yellow
     static let playhead = Color.white
+    static let silence = Color(red: 0.95, green: 0.30, blue: 0.34)
 }
 
 // MARK: - Canvas (thumbnails + waveform + segment chrome)
@@ -92,6 +111,8 @@ struct TimelineCanvas: View, Equatable {
     let mediaRevision: Int
     let thumbnails: [CGImage?]
     let waveform: WaveformData?
+    let viewStart: Double
+    let visibleDuration: Double
 
     nonisolated static func == (l: TimelineCanvas, r: TimelineCanvas) -> Bool {
         l.segments == r.segments
@@ -100,28 +121,33 @@ struct TimelineCanvas: View, Equatable {
             && l.hasAudio == r.hasAudio
             && l.mediaRevision == r.mediaRevision
             && l.sourceDuration == r.sourceDuration
+            && l.viewStart == r.viewStart
+            && l.visibleDuration == r.visibleDuration
     }
 
     var body: some View {
         Canvas { ctx, size in
-            let layout = StripLayout(segments: segments, width: size.width)
+            let layout = StripLayout(segments: segments, width: size.width,
+                                     viewStart: viewStart, visibleDuration: visibleDuration)
             guard layout.editDuration > 0 else { return }
 
             let filmH: CGFloat = hasVideo ? (hasAudio ? size.height * 0.62 : size.height) : 0
             let waveH = size.height - filmH
             let pxPerSec = layout.pxPerSec
 
-            for (i, e) in layout.entries.enumerated() {
+            for e in layout.entries {
                 let segRect = CGRect(x: e.x0, y: 0, width: e.x1 - e.x0, height: size.height)
-                ctx.fill(Path(segRect), with: .color(i.isMultiple(of: 2) ? StripStyle.segmentFill : StripStyle.segmentAltFill))
+                ctx.fill(Path(segRect), with: .color(e.index.isMultiple(of: 2) ? StripStyle.segmentFill : StripStyle.segmentAltFill))
 
                 var inner = ctx
                 inner.clip(to: Path(segRect))
 
                 if hasVideo, filmH > 2, !thumbnails.isEmpty {
                     let thumbW = max(8, filmH * aspect)
-                    var x = e.x0
-                    while x < e.x1 {
+                    // Start on the thumbnail grid, but skip whatever sits left of the viewport.
+                    var x = e.x0 + (e.x0 < 0 ? (-e.x0 / thumbW).rounded(.down) * thumbW : 0)
+                    let stop = min(e.x1, size.width)
+                    while x < stop {
                         let srcT = Double(e.segment.start) + Double((x + thumbW / 2 - e.x0) / pxPerSec)
                         let clamped = min(max(srcT, e.segment.start), e.segment.end)
                         let idx = min(thumbnails.count - 1, max(0, Int(clamped / sourceDuration * Double(thumbnails.count))))
@@ -137,8 +163,9 @@ struct TimelineCanvas: View, Equatable {
                     var path = Path()
                     let mid = filmH + waveH / 2
                     let halfH = (waveH / 2) * 0.9
-                    var x = e.x0.rounded(.down)
-                    while x < e.x1 {
+                    var x = max(e.x0, 0).rounded(.down)
+                    let stop = min(e.x1, size.width)
+                    while x < stop {
                         let srcT = Double(e.segment.start) + Double((x - e.x0) / pxPerSec)
                         let frac = min(1, max(0, srcT / sourceDuration))
                         let (lo, hi) = wf.level(atFraction: frac)
@@ -190,6 +217,26 @@ struct MarksOverlay: View {
     }
 }
 
+/// Red wash over the spans "Remove Silence" is about to cut, previewed live.
+struct SilenceOverlay: View {
+    let layout: StripLayout
+    let ranges: [(lo: Double, hi: Double)]
+
+    var body: some View {
+        Canvas { ctx, size in
+            for r in ranges {
+                let x0 = layout.x(forEdit: r.lo)
+                let x1 = layout.x(forEdit: r.hi)
+                guard x1 > 0, x0 < size.width else { continue }
+                let clipped = CGRect(x: max(0, x0), y: 0, width: min(x1, size.width) - max(0, x0), height: size.height)
+                ctx.fill(Path(clipped), with: .color(StripStyle.silence.opacity(0.34)))
+                ctx.stroke(Path(clipped), with: .color(StripStyle.silence.opacity(0.8)), lineWidth: 1)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
 struct PlayheadView: View {
     let x: CGFloat
 
@@ -224,7 +271,8 @@ struct TimelineStrip: View {
 
     var body: some View {
         GeometryReader { geo in
-            let layout = StripLayout(segments: model.displaySegments, width: geo.size.width)
+            let layout = StripLayout(segments: model.displaySegments, width: geo.size.width,
+                                     viewStart: model.viewStart, visibleDuration: model.visibleDuration)
             ZStack(alignment: .topLeading) {
                 StripStyle.background
                 if let doc = model.doc {
@@ -237,14 +285,32 @@ struct TimelineStrip: View {
                         aspect: doc.displaySize.width / max(1, doc.displaySize.height),
                         mediaRevision: model.mediaRevision,
                         thumbnails: model.thumbnails,
-                        waveform: model.waveform
+                        waveform: model.waveform,
+                        viewStart: model.viewStart,
+                        visibleDuration: model.visibleDuration
                     )
                     .equatable()
+                    if model.showSilenceSheet {
+                        SilenceOverlay(layout: layout, ranges: model.silenceEditRanges)
+                    }
                     MarksOverlay(layout: layout, markIn: model.markIn, markOut: model.markOut)
-                    PlayheadView(x: layout.x(forEdit: model.playheadEdit))
+                    if layout.isVisible(edit: model.playheadEdit) {
+                        PlayheadView(x: layout.x(forEdit: model.playheadEdit))
+                    }
+                    if model.isZoomed {
+                        ViewportMinimap(model: model)
+                            .frame(height: 4)
+                            .frame(maxHeight: .infinity, alignment: .bottom)
+                    }
                 }
             }
             .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let p): model.noteStripHover(x: p.x, width: geo.size.width)
+                case .ended: model.noteStripHover(x: nil, width: geo.size.width)
+                }
+            }
             .gesture(dragGesture(width: geo.size.width))
         }
     }
@@ -255,7 +321,8 @@ struct TimelineStrip: View {
                 guard model.doc != nil else { return }
                 if dragMode == nil {
                     // Hit-test against the committed segments (no preview yet at drag start).
-                    let committed = StripLayout(segments: model.segments, width: width)
+                    let committed = StripLayout(segments: model.segments, width: width,
+                                                viewStart: model.viewStart, visibleDuration: model.visibleDuration)
                     if let hit = committed.edgeHit(atX: v.startLocation.x, tolerance: 6) {
                         dragMode = .trim(index: hit.index, leading: hit.leading, pxPerSec: committed.pxPerSec)
                     } else {
@@ -268,7 +335,8 @@ struct TimelineStrip: View {
                 }
                 switch dragMode {
                 case .scrub:
-                    let layout = StripLayout(segments: model.displaySegments, width: width)
+                    let layout = StripLayout(segments: model.displaySegments, width: width,
+                                             viewStart: model.viewStart, visibleDuration: model.visibleDuration)
                     model.scrub(toEdit: layout.editTime(atX: v.location.x))
                 case .trim(let index, let leading, let pxPerSec):
                     model.trimPreview = TrimPreview(index: index,
@@ -292,6 +360,29 @@ struct TimelineStrip: View {
     }
 }
 
+// MARK: - Viewport minimap
+
+/// Hairline under the strip showing which slice of the whole edit you're looking at.
+struct ViewportMinimap: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        GeometryReader { geo in
+            let total = max(0.0001, model.editDuration)
+            let w = max(10, CGFloat(model.visibleDuration / total) * geo.size.width)
+            let x = min(CGFloat(model.viewStart / total) * geo.size.width, geo.size.width - w)
+            ZStack(alignment: .topLeading) {
+                Color.white.opacity(0.12)
+                Capsule()
+                    .fill(Color.white.opacity(0.75))
+                    .frame(width: w)
+                    .offset(x: max(0, x))
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
 // MARK: - Big waveform (main stage for audio-only files)
 
 struct BigWaveCanvas: View, Equatable {
@@ -299,22 +390,27 @@ struct BigWaveCanvas: View, Equatable {
     let sourceDuration: Double
     let mediaRevision: Int
     let waveform: WaveformData?
+    let viewStart: Double
+    let visibleDuration: Double
 
     nonisolated static func == (l: BigWaveCanvas, r: BigWaveCanvas) -> Bool {
         l.segments == r.segments && l.mediaRevision == r.mediaRevision && l.sourceDuration == r.sourceDuration
+            && l.viewStart == r.viewStart && l.visibleDuration == r.visibleDuration
     }
 
     var body: some View {
         Canvas { ctx, size in
-            let layout = StripLayout(segments: segments, width: size.width)
+            let layout = StripLayout(segments: segments, width: size.width,
+                                     viewStart: viewStart, visibleDuration: visibleDuration)
             guard layout.editDuration > 0, let wf = waveform else { return }
             let mid = size.height / 2
             let halfH = (size.height / 2) * 0.82
             let pxPerSec = layout.pxPerSec
             var path = Path()
             for e in layout.entries {
-                var x = e.x0.rounded(.down)
-                while x < e.x1 {
+                var x = max(e.x0, 0).rounded(.down)
+                let stop = min(e.x1, size.width)
+                while x < stop {
                     let srcT = Double(e.segment.start) + Double((x - e.x0) / pxPerSec)
                     let frac = min(1, max(0, srcT / sourceDuration))
                     let (lo, hi) = wf.level(atFraction: frac)
@@ -325,8 +421,8 @@ struct BigWaveCanvas: View, Equatable {
                 }
             }
             ctx.fill(path, with: .color(StripStyle.wave))
-            // Segment boundaries.
-            for e in layout.entries.dropFirst() {
+            // Segment boundaries (the clip's own start never counts as one).
+            for e in layout.entries where e.x0 > 0.5 && e.x0 < size.width {
                 ctx.fill(Path(CGRect(x: e.x0 - 0.5, y: 0, width: 1, height: size.height)),
                          with: .color(.white.opacity(0.25)))
             }
@@ -340,7 +436,8 @@ struct BigWaveformView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let layout = StripLayout(segments: model.displaySegments, width: geo.size.width)
+            let layout = StripLayout(segments: model.displaySegments, width: geo.size.width,
+                                     viewStart: model.viewStart, visibleDuration: model.visibleDuration)
             ZStack(alignment: .topLeading) {
                 Color(white: 0.07)
                 if let doc = model.doc, !doc.hasVideo {
@@ -348,12 +445,19 @@ struct BigWaveformView: View {
                         segments: model.displaySegments,
                         sourceDuration: doc.duration,
                         mediaRevision: model.mediaRevision,
-                        waveform: model.waveform
+                        waveform: model.waveform,
+                        viewStart: model.viewStart,
+                        visibleDuration: model.visibleDuration
                     )
                     .equatable()
                     .padding(.vertical, 24)
+                    if model.showSilenceSheet {
+                        SilenceOverlay(layout: layout, ranges: model.silenceEditRanges)
+                    }
                     MarksOverlay(layout: layout, markIn: model.markIn, markOut: model.markOut)
-                    PlayheadView(x: layout.x(forEdit: model.playheadEdit))
+                    if layout.isVisible(edit: model.playheadEdit) {
+                        PlayheadView(x: layout.x(forEdit: model.playheadEdit))
+                    }
                     if model.waveform == nil {
                         ProgressView("Reading audio…")
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -361,6 +465,12 @@ struct BigWaveformView: View {
                 }
             }
             .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let p): model.noteStripHover(x: p.x, width: geo.size.width)
+                case .ended: model.noteStripHover(x: nil, width: geo.size.width)
+                }
+            }
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { v in

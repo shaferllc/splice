@@ -40,6 +40,9 @@ struct ContentView: View {
                 WelcomeView()
             }
         }
+        .sheet(isPresented: $model.showSilenceSheet) {
+            SilenceSheet()
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear { model.installKeyMonitor() }
         .dropDestination(for: URL.self) { urls, _ in
@@ -133,7 +136,7 @@ struct TransportBar: View {
     @State private var showHelp = false
 
     var body: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             Button { model.step(by: -model.frameStep) } label: {
                 Image(systemName: "backward.frame.fill")
             }
@@ -151,7 +154,33 @@ struct TransportBar: View {
             }
             .help("Step forward (→, ⇧→ for 1s)")
 
-            if model.shuttleRate != 0, abs(model.shuttleRate) != 1 {
+            Button { model.toggleLoop() } label: {
+                Image(systemName: "repeat")
+                    .foregroundStyle(model.loopPlayback ? Color.accentColor : Color.secondary)
+            }
+            .help(model.loopPlayback
+                  ? "Looping the selection (⌘L to stop)"
+                  : "Loop playback of the in/out selection (⌘L)")
+
+            Menu {
+                ForEach(AppModel.speedOptions, id: \.self) { s in
+                    Button {
+                        model.setSpeed(s)
+                    } label: {
+                        Text(AppModel.speedLabel(s) + (s == model.playbackSpeed ? "  ✓" : ""))
+                    }
+                }
+            } label: {
+                Text(AppModel.speedLabel(model.playbackSpeed))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(model.playbackSpeed == 1 ? Color.secondary : Color.accentColor)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Preview speed — exports always run at 1×")
+
+            if model.shuttleRate != 0, abs(Double(model.shuttleRate) - model.playbackSpeed) > 0.001 {
                 Text("\(model.shuttleRate < 0 ? "◀" : "▶") \(Int(abs(model.shuttleRate)))×")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.orange)
@@ -162,7 +191,15 @@ struct TransportBar: View {
             Text("\(timeString(model.playheadEdit)) / \(timeString(model.editDuration))")
                 .font(.body.monospacedDigit())
 
-            Spacer()
+            Spacer(minLength: 8)
+
+            if let toast = model.toast {
+                Text(toast)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .transition(.opacity)
+            }
 
             if let i = model.markIn {
                 Text("IN \(timeString(i))")
@@ -179,6 +216,17 @@ struct TransportBar: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
+            Divider().frame(height: 16)
+
+            if model.doc?.hasVideo == true {
+                Button { model.saveFrame() } label: {
+                    Image(systemName: "camera")
+                }
+                .help("Save the frame at the playhead as a PNG (⇧⌘S)")
+            }
+
+            ZoomControls()
+
             Button { showHelp.toggle() } label: {
                 Image(systemName: "questionmark.circle")
             }
@@ -191,6 +239,35 @@ struct TransportBar: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(.bar)
+        .animation(.easeInOut(duration: 0.15), value: model.toast)
+    }
+}
+
+struct ZoomControls: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button { model.zoomOut() } label: {
+                Image(systemName: "minus.magnifyingglass")
+            }
+            .disabled(!model.isZoomed)
+            .help("Zoom out (⌘−)")
+
+            Button { model.zoomToFit() } label: {
+                Text(model.isZoomed ? String(format: "%.0f×", model.zoom) : "Fit")
+                    .font(.caption.monospacedDigit())
+                    .frame(minWidth: 26)
+            }
+            .disabled(!model.isZoomed)
+            .help("Zoom to fit the whole clip (⌘0)")
+
+            Button { model.zoomIn() } label: {
+                Image(systemName: "plus.magnifyingglass")
+            }
+            .disabled(model.zoom >= model.maxZoom - 0.001)
+            .help("Zoom in (⌘+, or ⌘-scroll over the timeline)")
+        }
     }
 }
 
@@ -206,8 +283,14 @@ struct ShortcutHelp: View {
         ("S", "Split segment at playhead"),
         ("Esc", "Clear selection and marks"),
         ("⌘Z / ⇧⌘Z", "Undo / Redo"),
+        ("⌘L", "Loop the in/out selection"),
+        ("⌘K", "Remove silence…"),
+        ("⇧⌘S / ⇧⌘C", "Save / copy frame at playhead"),
+        ("⌘+ / ⌘− / ⌘0", "Zoom in / out / fit"),
+        ("⌘9", "Zoom to selection"),
         ("⌘E", "Export"),
         ("Drag segment edge", "Fine trim"),
+        ("⌘-scroll", "Zoom timeline; scroll to pan"),
     ]
 
     var body: some View {
@@ -220,6 +303,79 @@ struct ShortcutHelp: View {
             }
         }
         .padding(16)
+    }
+}
+
+// MARK: - Remove silence sheet
+
+struct SilenceSheet: View {
+    @EnvironmentObject var model: AppModel
+
+    private var stats: (count: Int, duration: Double) { model.silenceRemovalStats }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Remove Silence").font(.title3.bold())
+            Text("Quiet stretches get cut out and the gaps closed. The spans marked in red on the timeline are what goes.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            slider("Quieter than",
+                   value: $model.silenceThresholdDB,
+                   range: -70 ... -15,
+                   step: 1,
+                   readout: "\(Int(model.silenceThresholdDB)) dB")
+
+            slider("Lasting at least",
+                   value: $model.silenceMinLength,
+                   range: 0.1...5,
+                   step: 0.1,
+                   readout: String(format: "%.1f s", model.silenceMinLength))
+
+            slider("Leave a breath of",
+                   value: $model.silencePadding,
+                   range: 0...0.5,
+                   step: 0.01,
+                   readout: String(format: "%.2f s", model.silencePadding))
+
+            Group {
+                if stats.count == 0 {
+                    Label("Nothing that quiet, that long. Try a higher threshold.", systemImage: "waveform")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Label("\(stats.count) silent span\(stats.count == 1 ? "" : "s") · removes \(timeString(stats.duration)) of \(timeString(model.editDuration))",
+                          systemImage: "scissors")
+                }
+            }
+            .font(.callout)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { model.cancelSilenceRemoval() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Remove") { model.applySilenceRemoval() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(stats.count == 0)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+        .onChange(of: model.silenceThresholdDB) { _, _ in model.detectSilence() }
+        .onChange(of: model.silenceMinLength) { _, _ in model.detectSilence() }
+        .onChange(of: model.silencePadding) { _, _ in model.detectSilence() }
+    }
+
+    private func slider(_ title: String, value: Binding<Double>,
+                        range: ClosedRange<Double>, step: Double, readout: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(title).font(.callout)
+                Spacer()
+                Text(readout).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            Slider(value: value, in: range, step: step)
+        }
     }
 }
 

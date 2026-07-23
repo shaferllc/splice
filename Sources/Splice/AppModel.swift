@@ -19,6 +19,14 @@ struct Segment: Identifiable, Equatable, Sendable {
     var duration: Double { max(0, end - start) }
 }
 
+/// A span of the *source* file, in source-time seconds. Used for detected silence.
+struct SourceSpan: Equatable, Sendable {
+    var start: Double
+    var end: Double
+
+    var duration: Double { max(0, end - start) }
+}
+
 struct TrimPreview: Equatable {
     var index: Int
     var leadingEdge: Bool
@@ -97,6 +105,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var doc: LoadedClip?
     @Published var isLoading = false
     @Published var errorMessage: String?
+    /// Short-lived confirmation shown in the transport bar (frame saved, frame copied…).
+    @Published var toast: String?
+    private var toastTask: Task<Void, Never>?
 
     // Edit state
     @Published var segments: [Segment] = []
@@ -112,7 +123,23 @@ final class AppModel: ObservableObject {
     @Published var playheadEdit: Double = 0
     @Published var isPlaying = false
     @Published var shuttleRate: Float = 0
+    @Published var loopPlayback = false
+    @Published private(set) var playbackSpeed: Double = 1
     var isScrubbing = false
+
+    // Timeline viewport (zoom is a factor of the whole edit; viewStart is edit-time seconds at the left edge)
+    @Published var zoom: Double = 1
+    @Published var viewStart: Double = 0
+    private var stripHovering = false
+    private var stripHoverX: CGFloat = 0
+    private var stripWidth: CGFloat = 1
+
+    // Silence removal
+    @Published var showSilenceSheet = false
+    @Published var silenceThresholdDB: Double = -42
+    @Published var silenceMinLength: Double = 0.5
+    @Published var silencePadding: Double = 0.08
+    @Published var detectedSilences: [SourceSpan] = []
 
     // Media strips
     @Published var thumbnails: [CGImage?] = []
@@ -131,6 +158,7 @@ final class AppModel: ObservableObject {
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var keyMonitor: Any?
+    private var scrollMonitor: Any?
     private var thumbTask: Task<Void, Never>?
     private var waveTask: Task<Void, Never>?
 
@@ -141,6 +169,12 @@ final class AppModel: ObservableObject {
                 guard let self, self.doc != nil else { return }
                 if !self.isScrubbing {
                     self.playheadEdit = time.seconds.isFinite ? max(0, time.seconds) : 0
+                    self.followPlayhead()
+                }
+                // Loop the in/out selection. The whole-clip case is handled by the end-of-item observer.
+                if self.loopPlayback, self.player.rate > 0, !self.isScrubbing,
+                   let (lo, hi) = self.selectionRange, self.playheadEdit >= hi - 0.02 {
+                    self.seek(toEdit: lo)
                 }
                 // Keep UI state honest if playback stopped on its own.
                 if self.player.rate == 0, self.isPlaying {
@@ -148,6 +182,16 @@ final class AppModel: ObservableObject {
                     self.shuttleRate = 0
                 }
             }
+        }
+    }
+
+    func flash(_ message: String) {
+        toast = message
+        toastTask?.cancel()
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.toast = nil
         }
     }
 
@@ -275,6 +319,10 @@ final class AppModel: ObservableObject {
             waveform = nil
             mediaRevision += 1
             exportState = .idle
+            zoom = 1
+            viewStart = 0
+            detectedSilences = []
+            showSilenceSheet = false
 
             rebuildPlayerItem(seekTo: 0)
             startThumbnailLoad()
@@ -326,7 +374,10 @@ final class AppModel: ObservableObject {
 
     func rebuildPlayerItem(seekTo editTime: Double?) {
         guard doc != nil, let comp = makeComposition(includeAudio: true) else { return }
+        clampViewport()
         let item = AVPlayerItem(asset: comp)
+        // Keeps voices intelligible when previewing at 0.5× or 2×.
+        item.audioTimePitchAlgorithm = .spectral
         player.replaceCurrentItem(with: item)
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
@@ -337,6 +388,13 @@ final class AppModel: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                if self.loopPlayback {
+                    self.seek(toEdit: self.selectionRange?.lo ?? 0)
+                    self.player.rate = Float(self.playbackSpeed)
+                    self.isPlaying = true
+                    self.shuttleRate = Float(self.playbackSpeed)
+                    return
+                }
                 self.isPlaying = false
                 self.shuttleRate = 0
                 self.playheadEdit = self.editDuration
@@ -359,12 +417,35 @@ final class AppModel: ObservableObject {
         if player.rate != 0 {
             pause()
         } else {
-            if playheadEdit >= editDuration - 0.01 {
+            if loopPlayback, let (lo, hi) = selectionRange, playheadEdit < lo || playheadEdit >= hi - 0.01 {
+                seek(toEdit: lo)
+            } else if playheadEdit >= editDuration - 0.01 {
                 seek(toEdit: 0)
             }
-            player.rate = 1
+            player.rate = Float(playbackSpeed)
             isPlaying = true
-            shuttleRate = 1
+            shuttleRate = Float(playbackSpeed)
+        }
+    }
+
+    static let speedOptions: [Double] = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2]
+
+    static func speedLabel(_ s: Double) -> String { String(format: "%g×", s) }
+
+    /// Preview speed only — exports always run at 1×.
+    func setSpeed(_ s: Double) {
+        playbackSpeed = min(max(0.25, s), 2)
+        if player.rate > 0 {
+            player.rate = Float(playbackSpeed)
+            shuttleRate = Float(playbackSpeed)
+        }
+    }
+
+    func toggleLoop() {
+        loopPlayback.toggle()
+        if loopPlayback, player.rate > 0, let (lo, hi) = selectionRange,
+           playheadEdit < lo || playheadEdit >= hi {
+            seek(toEdit: lo)
         }
     }
 
@@ -414,6 +495,100 @@ final class AppModel: ObservableObject {
         isScrubbing = false
     }
 
+    // MARK: Timeline viewport
+
+    /// Never zoom past this much visible timeline — below it the strip is all playhead and no clip.
+    static let minVisibleDuration = 0.4
+
+    var visibleDuration: Double {
+        guard editDuration > 0 else { return 1 }
+        return editDuration / max(1, zoom)
+    }
+
+    var maxZoom: Double { max(1, editDuration / Self.minVisibleDuration) }
+
+    var isZoomed: Bool { zoom > 1.001 }
+
+    func clampViewport() {
+        zoom = min(max(1, zoom), maxZoom)
+        viewStart = min(max(0, viewStart), max(0, editDuration - visibleDuration))
+    }
+
+    /// Zoom keeping `anchorEdit` (defaults to the playhead) pinned where it sits on screen.
+    func setZoom(_ z: Double, anchorEdit: Double? = nil) {
+        guard editDuration > 0 else { return }
+        let anchor = min(max(0, anchorEdit ?? playheadEdit), editDuration)
+        let before = visibleDuration
+        let fraction = before > 0 ? (anchor - viewStart) / before : 0.5
+        zoom = min(max(1, z), maxZoom)
+        viewStart = anchor - fraction * visibleDuration
+        clampViewport()
+    }
+
+    func zoomIn() { setZoom(zoom * 1.6) }
+
+    func zoomOut() { setZoom(zoom / 1.6) }
+
+    func zoomToFit() {
+        zoom = 1
+        viewStart = 0
+    }
+
+    func zoomToSelection() {
+        guard let (lo, hi) = selectionRange, editDuration > 0 else { NSSound.beep(); return }
+        let span = max(Self.minVisibleDuration, (hi - lo) * 1.2)
+        zoom = min(max(1, editDuration / span), maxZoom)
+        viewStart = (lo + hi) / 2 - visibleDuration / 2
+        clampViewport()
+    }
+
+    func pan(bySeconds delta: Double) {
+        guard isZoomed else { return }
+        viewStart += delta
+        clampViewport()
+    }
+
+    /// Scroll the viewport along while playing so the playhead never runs off the edge.
+    private func followPlayhead() {
+        guard isZoomed, isPlaying else { return }
+        let lead = visibleDuration * 0.15
+        if playheadEdit > viewStart + visibleDuration - lead || playheadEdit < viewStart {
+            viewStart = playheadEdit - lead
+            clampViewport()
+        }
+    }
+
+    /// The timeline strips report the pointer so scroll-wheel zoom has something to anchor on.
+    func noteStripHover(x: CGFloat?, width: CGFloat) {
+        stripWidth = max(1, width)
+        if let x {
+            stripHovering = true
+            stripHoverX = x
+        } else {
+            stripHovering = false
+        }
+    }
+
+    private func handleScrollWheel(_ e: NSEvent) -> Bool {
+        guard doc != nil, stripHovering, editDuration > 0, !showExportSheet else { return false }
+        let pxPerSec = stripWidth / CGFloat(visibleDuration)
+        let hoverTime = viewStart + Double(stripHoverX / pxPerSec)
+        let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if mods.contains(.command) || mods.contains(.option) {
+            let dy = e.scrollingDeltaY
+            guard dy != 0 else { return true }
+            setZoom(zoom * pow(1.005, Double(dy)), anchorEdit: hoverTime)
+            return true
+        }
+        guard isZoomed else { return false }
+        let dx = e.scrollingDeltaX
+        let dy = e.scrollingDeltaY
+        let raw = abs(dx) >= abs(dy) ? dx : dy
+        guard raw != 0 else { return true }
+        pan(bySeconds: -Double(raw / pxPerSec))
+        return true
+    }
+
     // MARK: Marks
 
     func setMarkIn() {
@@ -439,7 +614,7 @@ final class AppModel: ObservableObject {
         EditSnapshot(segments: segments, markIn: markIn, markOut: markOut)
     }
 
-    private func pushUndo() {
+    func pushUndo() {
         undoStack.append(currentSnapshot)
         if undoStack.count > 200 { undoStack.removeFirst() }
         redoStack = []
@@ -621,10 +796,15 @@ final class AppModel: ObservableObject {
             let handled = MainActor.assumeIsolated { self.handleKeyDown(event) }
             return handled ? nil : event
         }
+        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self else { return event }
+            let handled = MainActor.assumeIsolated { self.handleScrollWheel(event) }
+            return handled ? nil : event
+        }
     }
 
     private func handleKeyDown(_ e: NSEvent) -> Bool {
-        guard doc != nil, !showExportSheet else { return false }
+        guard doc != nil, !showExportSheet, !showSilenceSheet else { return false }
         guard let win = e.window, win.sheetParent == nil, !(win is NSPanel) else { return false }
         if let r = win.firstResponder, r is NSText || r is NSTextView { return false }
         let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)

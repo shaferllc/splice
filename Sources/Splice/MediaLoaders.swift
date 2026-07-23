@@ -8,7 +8,7 @@ struct ThumbSet: @unchecked Sendable {
     let images: [CGImage?]
 }
 
-private struct CGImageBox: @unchecked Sendable {
+struct CGImageBox: @unchecked Sendable {
     let image: CGImage?
 }
 
