@@ -2,13 +2,15 @@
 # Usage:
 #   ./make-app.sh          build for this Mac, install to /Applications, launch
 #   ./make-app.sh --dist   build a universal dist/Splice.app plus a .zip and .dmg
-# VERSION=x.y.z overrides the bundle version (defaults to 0.1.0).
+#
+# The version comes from the VERSION file; VERSION=x.y.z in the environment
+# overrides it, which is how the release workflow stamps a build.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 DIST=0
 [ "${1:-}" = "--dist" ] && DIST=1
-SHORT_VERSION="${VERSION:-0.1.0}"
+SHORT_VERSION="${VERSION:-$(tr -d '[:space:]' < VERSION 2>/dev/null || echo 0.1.0)}"
 
 if [ "$DIST" = "1" ]; then
   # Anything people download has to run on both architectures — an arm64-only
@@ -32,11 +34,9 @@ STAGE="$(mktemp -d)"
 APP="$STAGE/Splice.app"
 echo "› Assembling in staging: $APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BINARY"    "$APP/Contents/MacOS/Splice"
-cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+cp "$BINARY"     "$APP/Contents/MacOS/Splice"
+cp AppIcon.icns  "$APP/Contents/Resources/AppIcon.icns"
 
-# The document types are what let Finder open a clip with Splice and what make
-# a file dropped on the Dock icon reach AppDelegate.application(_:open:).
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
