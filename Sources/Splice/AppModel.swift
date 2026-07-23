@@ -1,4 +1,8 @@
-import AVFoundation
+// AVAssetTrack and friends are only annotated Sendable in recent SDKs; older
+// ones (Xcode 16.4, what the CI runner ships) reject `await loadTracks(...)`
+// from the main actor outright. @preconcurrency keeps one source of truth
+// building on both.
+@preconcurrency import AVFoundation
 import AppKit
 import SwiftUI
 

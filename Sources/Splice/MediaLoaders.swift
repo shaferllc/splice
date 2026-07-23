@@ -1,4 +1,5 @@
-import AVFoundation
+// See AppModel.swift: older SDKs lack the Sendable annotations on AV types.
+@preconcurrency import AVFoundation
 import CoreGraphics
 import Foundation
 
