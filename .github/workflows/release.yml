@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: swift build -c release
+
+      - name: Build app bundle, zip and disk image
+        run: VERSION="${GITHUB_REF_NAME#v}" ./make-app.sh --dist
+
+      - name: Verify the disk image
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          DMG="dist/Splice-${VERSION}.dmg"
+          test -f "$DMG"
+          # Both architectures, or the download is broken for every Intel Mac.
+          lipo -archs dist/Splice.app/Contents/MacOS/Splice | tee /dev/stderr | grep -q x86_64
+          lipo -archs dist/Splice.app/Contents/MacOS/Splice | grep -q arm64
+          # Mount it the way a downloader would, and confirm the drag-to-install
+          # layout survived packaging: the app plus an /Applications alias.
+          hdiutil attach "$DMG" -nobrowse -quiet -mountpoint /tmp/splicedmg
+          test -x /tmp/splicedmg/Splice.app/Contents/MacOS/Splice
+          test -L /tmp/splicedmg/Applications
+          codesign --verify --deep --strict /tmp/splicedmg/Splice.app
+          hdiutil detach /tmp/splicedmg -quiet
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/Splice-*.dmg dist/Splice-*.zip \
+            --title "Splice $GITHUB_REF_NAME" \
+            --notes-file - <<'NOTES'
+          The quick audio + video chopper macOS never shipped. Open a clip, cut
+          out what you don't want, export. No project file, no track stack — the
+          file you opened is the session.
+
+          **Install:** download the `.dmg`, open it, and drag `Splice.app` to the
+          `Applications` folder beside it. (The `.zip` is the same app, if you
+          prefer it.) Universal — Apple Silicon and Intel, macOS 14+.
+
+          The app is ad-hoc signed rather than notarized, so macOS quarantines
+          it on download. Open it once via **System Settings → Privacy &
+          Security → Open Anyway**, or clear the flag yourself:
+
+          ```
+          xattr -d com.apple.quarantine /Applications/Splice.app
+          ```
+
+          More at [splice.shafer.llc](https://splice.shafer.llc).
+          NOTES
